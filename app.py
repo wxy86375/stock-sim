@@ -93,7 +93,7 @@ def compute_picks(max_age_hours=6.0, non_blocking=False):
         for code, i in idx_of.items():
             if i is None:
                 continue
-            sig = st.compute_signal(rows_map[code], i)
+            sig = st.compute_signal(rows_map[code], i, name=names.get(code, ""), code=code)
             if sig:
                 cands.append({"code": code, "name": names.get(code, ""),
                               "score": round(sig[0], 3), "reason": sig[1]})

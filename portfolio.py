@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import date as _date
 
-from strategy import COST_STOP, STOP_LOSS, TRAIL_EXIT
+from strategy import ATR_MULT, ATR_WINDOW, COST_STOP, STOP_LOSS, TRAIL_EXIT
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data")
@@ -87,7 +87,7 @@ def buy(state=None, code="", name="", price=None, max_positions=3, note=""):
             pos["cost_price"] = (pos["cost_price"] * pos["shares"] + price * shares) / total_shares
             pos["shares"] = total_shares
         else:
-            st["positions"][code] = {"name": name, "shares": shares,
+            st["positions"][code] = {"code": code, "name": name, "shares": shares,
                                      "cost_price": price, "peak": price,
                                      "buy_date": _bj_today()}
         _log(st, "buy", code, name or "", price, shares, fee, note=note)
@@ -112,6 +112,41 @@ def sell(state=None, code="", price=None):
         del st["positions"][code]
         save(st)
         return pos["shares"], pnl_pct, "卖出 @ %.2f, 盈亏 %+.2f%%" % (px, pnl_pct * 100)
+
+
+# ATR缓存 {code: (日期, atr)}：每日每票只拉一次K线（走本地缓存文件，收盘后无额外网络请求）
+_ATR_CACHE = {}
+
+
+def _code_of(pos):
+    """兼容新旧持仓：代码优先，缺则回退名称。"""
+    return pos.get("code") or pos.get("name", "")
+
+
+def _atr_for(pos):
+    """持仓的ATR14（SMA(TR,14)，不含今日未完成bar）；取数失败/数据不足返回 None。"""
+    code = _code_of(pos)
+    today = _bj_today()
+    hit = _ATR_CACHE.get(code)
+    if hit and hit[0] == today:
+        return hit[1]
+    val = None
+    try:
+        from market_data import get_kline, market_closed_today
+        rows = get_kline(code, days=ATR_WINDOW + 15)
+        if not market_closed_today() and rows and rows[-1]["date"] == today:
+            rows = rows[:-1]
+        if len(rows) >= ATR_WINDOW + 1:
+            trs = []
+            for k in range(len(rows) - ATR_WINDOW, len(rows)):
+                r, pc = rows[k], rows[k - 1]["close"]
+                trs.append(max(r["high"] - r["low"],
+                               abs(r["high"] - pc), abs(r["low"] - pc)))
+            val = sum(trs) / ATR_WINDOW
+    except Exception:  # noqa: BLE001
+        val = None
+    _ATR_CACHE[code] = (today, val)
+    return val
 
 
 def _held_days(pos):
@@ -164,11 +199,22 @@ def mark_to_market(state=None, quotes=None, execute=True):
             if not execute:                    # 待机模式：只刷新估值，不动仓
                 continue
 
-            # 1) 移动止损：跌破 max(成本*COST_STOP, 高点*STOP_LOSS)
-            trail_stop = max(pos["cost_price"] * COST_STOP, pos["peak"] * STOP_LOSS)
+            # 1) 移动止损：跌破有效止损价
+            if ATR_MULT:
+                # 波动自适应：高点 - N*ATR14，且只收紧不放松(不低于成本止损)
+                atr = _atr_for(pos)
+                if atr is not None:
+                    trail_stop = max(pos["cost_price"] * COST_STOP, pos["peak"] - ATR_MULT * atr)
+                    stop_tag = "ATR跟踪止损"
+                else:
+                    trail_stop = pos["cost_price"] * COST_STOP
+                    stop_tag = "成本止损(ATR取数失败)"
+            else:
+                trail_stop = max(pos["cost_price"] * COST_STOP, pos["peak"] * STOP_LOSS)
+                stop_tag = "移动止损"
             if px <= trail_stop and pos["shares"] > 0:
-                pnl_pct = _do_sell(st, code, px, "移动止损")
-                actions[code] = "移动止损触发! 已卖出@%.2f (%+.1f%%)" % (px, pnl_pct * 100)
+                pnl_pct = _do_sell(st, code, px, stop_tag)
+                actions[code] = "%s触发! 已卖出@%.2f (%+.1f%%)" % (stop_tag, px, pnl_pct * 100)
                 continue
 
             # 2) 时间止盈：持有≥5日且自高点回撤>TRAIL_EXIT（与回测口径一致）

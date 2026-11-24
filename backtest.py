@@ -17,7 +17,7 @@ FEE_BUY, FEE_SELL = 0.00025, 0.00075   # 佣金(买卖) + 印花税(卖出)
 
 
 def run(days=120, n_stocks=250, max_pos=3, capital=1_000_000.0,
-        cost_stop=None, peak_stop=None):
+        cost_stop=None, peak_stop=None, atr_mult=None):
     if cost_stop is None:
         cost_stop = st.COST_STOP
     if peak_stop is None:
@@ -72,7 +72,8 @@ def run(days=120, n_stocks=250, max_pos=3, capital=1_000_000.0,
                 continue                     # 停牌，继续持有
             bar = rows_map[code][j]
             pos["history"].append(bar)
-            should_sell, reason = st.check_exit(pos["history"], pos["buy_price"], cost_stop, peak_stop)
+            should_sell, reason = st.check_exit(pos["history"], pos["buy_price"],
+                                                cost_stop, peak_stop, atr_mult)
             if not should_sell and t == len(test_dates) - 1:
                 should_sell, reason = True, "回测结束平仓"
             if should_sell:
@@ -93,7 +94,7 @@ def run(days=120, n_stocks=250, max_pos=3, capital=1_000_000.0,
         # ---------- 2) 开盘买入（昨日收盘信号，今日开盘执行） ----------
         if prev_date:
             held = set(positions)
-            cands = st.pick_top(rows_map, lambda c: date_lookup[c].get(prev_date))
+            cands = st.pick_top(rows_map, lambda c: date_lookup[c].get(prev_date), names=names)
             for code, score, reason in cands:
                 if len(positions) >= max_pos or code in held:
                     continue
@@ -189,5 +190,7 @@ if __name__ == "__main__":
                     help="成本止损比例，如0.97=跌破成本3%%离场（默认取strategy.COST_STOP）")
     ap.add_argument("--peak-stop", dest="peak_stop", type=float, default=None,
                     help="高点回撤止损比例，如0.94=距高点6%%离场（默认取strategy.STOP_LOSS）")
+    ap.add_argument("--atr-mult", dest="atr_mult", type=float, default=None,
+                    help="波动自适应止损: 止损=高点-N*ATR14(只收紧不放松)。如3.0；不传=固定回撤口径")
     a = ap.parse_args()
-    run(a.days, a.stocks, a.max_pos, a.capital, a.cost_stop, a.peak_stop)
+    run(a.days, a.stocks, a.max_pos, a.capital, a.cost_stop, a.peak_stop, a.atr_mult)

@@ -84,7 +84,7 @@ def pick_candidates(limit=20):
     for code, rows in rows_map.items():
         if rows[-1]["date"] != latest_date:      # 只要最新交易日有数据的
             continue
-        sig = st.compute_signal(rows, len(rows) - 1)
+        sig = st.compute_signal(rows, len(rows) - 1, name=names.get(code, ""), code=code)
         if sig:
             out.append((code, names.get(code, ""), round(sig[0], 3), sig[1]))
     out.sort(key=lambda x: -x[2])
