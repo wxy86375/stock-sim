@@ -358,7 +358,7 @@ function render(s){
     else{ab.className="autobtn off";ab.textContent="⏻ 自动交易: 关";}
   }
   const as_=$("autostatus");
-  if(as_){as_.textContent=s.auto_enabled?("运行中 · 最多%d只"%(s.auto_max_positions||10)):"待机(最多"+(s.auto_max_positions||10)+"只)";as_.className=s.auto_enabled?"pos":"neg";}
+  if(as_){as_.textContent=s.auto_enabled?("运行中 · 最多"+(s.auto_max_positions||10)+"只"):"待机(最多"+(s.auto_max_positions||10)+"只)";as_.className=s.auto_enabled?"pos":"neg";}
 
   $("posbody").innerHTML=s.positions.length?s.positions.map(p=>`<tr>
     <td>${p.code} ${p.name}</td><td>${fmt(p.cost)}</td><td>${fmt(p.last)}${(p.buy_date?' <span class="tag">'+p.buy_date+'</span>':'')}</td>
