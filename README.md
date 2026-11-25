@@ -1,72 +1,64 @@
-# A股多因子选股 · 模拟盘
+# A-Share Multi-Factor Stock Screener & Paper-Trading Simulator
 
-实时行情 + 多因子选股 + 虚拟资金模拟交易（100万初始资金）。
+Real-time quotes + multi-factor stock selection + simulated portfolio trading (¥1,000,000 virtual capital), with a full historical backtester. Built for the A-share market (Shanghai/Shenzhen). Only two runtime dependencies: `flask` and `requests`.
 
-## 快速开始
-
-```bash
-pip3 install flask requests        # 仅依赖这两个库
-cd ~/stock-sim
-
-python3 backtest.py                # ① 先跑历史回测，看策略真实胜率/盈亏比（约2分钟）
-python3 app.py                     # ② 启动Web界面 http://127.0.0.1:8765
-```
-
-## Web 功能（http://127.0.0.1:8765）
-
-- **账户资产**：实时估值、总收益率（红涨绿跌）
-- **历史回测统计 + 资产曲线**：胜率、平均盈亏、盈亏比、最大回撤
-- **策略选股推荐**：基于最新收盘K线的多因子信号，带买入理由；点“买入”按实时价模拟成交
-- **当前持仓**：成本/现价/浮动盈亏，可一键卖出；“移动止损检查”按钮按最新价触发止损
-
-## 命令行（无需浏览器）
+## Quick start
 
 ```bash
-python3 app.py picks               # 今日选股Top20及理由
-python3 app.py status              # 账户与持仓(实时价)
-python3 app.py buy 600519          # 模拟买入(约1/3可用资金, 按最新价)
-python3 app.py sell 600519         # 全部卖出
-python3 app.py stopcheck           # 手动触发移动止损检查
+pip3 install flask requests
+python3 backtest.py    # ① run historical backtest first (win rate, P/L ratio, ~2 min)
+python3 app.py         # ② start web UI at http://127.0.0.1:8765
 ```
 
-## 策略规则（透明可审计）
+## Features
 
-**选股信号**（每个交易日收盘后评估，次日开盘执行 → 无未来函数）：
-1. 趋势：`close > MA20 > MA60`（多头排列）
-2. 动量：近20日涨幅>0 且 近5日涨幅>0
-3. 量能：当日量比≥1.1，近5日日均成交额>1亿元
-4. 波动：20日日收益率标准差<4%
+- **Web dashboard**: live portfolio valuation, backtest statistics with equity curve, factor-based picks with per-stock buy rationale, one-click paper buy/sell, trailing-stop check
+- **CLI** (no browser needed): `picks` / `status` / `buy <code>` / `sell <code>` / `stopcheck`
+- **Backtester**: long-window backtests with commission + stamp-duty modeling, out-of-sample validation, parameter comparison
+- **Transparent, auditable strategy** — every rule is plain code, no black box
 
-**卖出规则**：
-- T+1开盘价买入（回测口径）/ 实时价（模拟盘口径）
-- 移动止损：现价 ≤ max(成本×0.91, 历史高点×0.88) → 离场（参数扫描选定，见下）
-- 时间止盈：持有≥5个交易日后，自持仓期高点回撤>7% → 离场
+## Strategy rules (transparent & auditable)
 
-**止损参数调优记录（2026-11-17）**：对成本止损/高点回撤做了网格扫描+样本外验证。旧值(0.97/0.94)过紧，被日常波动反复扫出——近120日回测亏-28%、胜率仅28%；新默认值 **COST_STOP=0.91 / STOP_LOSS=0.88** 下：近120日 -9.1%(胜率45.5%)，样本外60日 +2.9%，样本外150日 **+22.5%**(旧参数同期+2.8%，最大回撤-39%→-22%)。可用 `python3 backtest.py --cost-stop 0.97 --peak-stop 0.94` 复现对比。
+**Entry signals** (evaluated after each daily close, executed at next open — no lookahead bias):
+1. Trend: `close > MA20 > MA60`
+2. Momentum: 20-day return > 0 and 5-day return > 0
+3. Volume: same-day volume ratio ≥ 1.1, 5-day average daily turnover > ¥100M
+4. Volatility: 20-day std of daily returns < 4%
 
-**费用**：佣金万2.5（双边）+ 印花税万7.5（卖出）。
+**Exits**:
+- Entry: T+1 open price (backtest) / live price (paper trading)
+- Trailing stop: price ≤ max(cost × 0.91, peak × 0.88) → exit
+- Time stop: after ≥ 5 trading days, drawdown > 7% from in-position high → exit
 
-## 数据源
+**Stop parameters**: grid-searched and out-of-sample validated (2026-11). Old defaults (0.97/0.94) were over-tight and got whipsawed by daily noise — 120d backtest −28%, 28% win rate. New defaults **COST_STOP=0.91 / STOP_LOSS=0.88**: 120d −9.1% (45.5% win rate), 60d out-of-sample +2.9%, 150d out-of-sample **+22.5%** (old params: +2.8% over the same window; max drawdown −39% → −22%). Reproduce the comparison: `python3 backtest.py --cost-stop 0.97 --peak-stop 0.94`.
 
-| 用途 | 接口 | 说明 |
-|---|---|---|
-| 实时行情 | qt.gtimg.cn (腾讯) | ~3-5秒延迟，免费无鉴权 |
-| 历史K线/列表 | push2.eastmoney.com (东方财富) | 前复权日K，本地缓存于 `data_cache/`（当日有效） |
+**Costs**: commission 0.025% (both sides) + stamp duty 0.075% (sell side).
 
-## 文件结构
+## Data sources
+
+| Use | Endpoint | Notes |
+| --- | --- | --- |
+| Real-time quotes | qt.gtimg.cn (Tencent) | ~3–5 s delay, free, no auth |
+| Historical K-line / stock list | push2.eastmoney.com (Eastmoney) | forward-adjusted daily bars; local cache in `data_cache/` (day-valid) |
+
+## Architecture
 
 ```
 stock-sim/
-├── market_data.py   # 行情数据层(实时+历史, 缓存, 并发抓取)
-├── strategy.py      # 多因子选股 + 止损规则 (纯Python, 无numpy)
-├── backtest.py      # 回测引擎 → data/backtest_result.json
-├── portfolio.py     # 模拟账户(买卖/估值/止损, 持久化 data/portfolio.json)
-└── app.py           # Flask Web界面 + CLI入口
+├── market_data.py   # data layer: real-time + historical, caching, concurrent fetch
+├── strategy.py      # multi-factor screening + exit rules (pure Python, no numpy)
+├── backtest.py      # backtest engine → data/backtest_result.json
+├── portfolio.py     # paper account: trades/valuation/stops, persisted to data/portfolio.json
+└── app.py           # Flask web UI + CLI entry
 ```
 
-## 已知限制
+## Known limitations
 
-- 股票池为市值前~300只（剔除ST由列表接口天然完成），小盘股不在池内
-- 实时价成交 ≠ T+1开盘成交：模拟盘的”买入”按点击时刻最新价，回测严格按次日开盘价，两者略有口径差
-- 停牌/涨跌停处理：回测中停牌日跳过、涨停板按开盘价理想化成交
-- **盘中K线**：选股/回测只在当日15:05前剔除未走完的今日bar（用最近完整交易日评估信号）；15:05后自动纳入今日。K线缓存盘中最长1小时，收盘后只认收盘时刻抓的数据；网络失败时回退旧缓存保证股票池覆盖
+- Universe ≈ top ~300 stocks by market cap (ST stocks are naturally excluded by the list API); small caps out of scope
+- Paper fills use the live price at click time vs backtest fills at next-day open — a small basis difference
+- Suspend / limit-up handling: suspended days skipped in backtests; limit-up assumed filled at open (idealized)
+- Intraday K-line: signals use the last completed trading day until 15:05, then include today's bar; intraday cache TTL 1 h; stale-cache fallback keeps universe coverage when the network fails
+
+---
+
+中文摘要：A股多因子选股 + 历史回测 + 百万虚拟资金模拟盘。仅依赖 flask + requests。选股四条件（多头排列/动量/量能/低波），卖出用网格扫描+样本外验证选定的移动止损（0.91/0.88）。近120日回测 −9.1%（胜率45.5%），样本外150日 +22.5%。
