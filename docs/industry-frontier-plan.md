@@ -1,0 +1,100 @@
+# 市场行业前沿分析模块 · 方案 v1（设计定稿待确认）
+
+状态：2026-11-27 设计咨询完成（元芳 × Claude Code 共同评审），数据接口已实证。
+分支：main。涉及文件：market_data.py / strategy.py / backtest.py / autotrader.py / app.py，新增 industry.py。
+
+## 1. 目标
+
+分析市场当前前沿（领先）行业：行业轮动、领涨板块、板块资金流。两层输出：
+
+- **L1 展示层**：web + CLI 显示当前领涨/领跌 top10 行业 + 分项（20/60 日涨幅、主力净流入、当日涨跌家数、领涨股）
+- **L2 决策层**（可选、默认关）：按个股行业归属对综合评分做软倾斜，让选股倾向前沿行业
+
+## 2. 数据接口（2026-11-27 实证）
+
+| 用途 | Endpoint | 参数/字段 | 验证 |
+|---|---|---|---|
+| 行业板块列表（496 个，申万 L1/L2/L3 混排） | push2 `/api/qt/clist/get` | `fs=m:90 t:2`，`fields=f12,f14,f3,f104,f105,f128,f136`（f104/f105=当日涨跌家数，f128/f136=领涨/领跌股） | ✅ total=496，字段全有 |
+| 个股行业归属 | 同上（`get_stock_list` 复用） | fields 加 `f100` | ✅ 与 t:2 板块名**同套申万分类，精确匹配率 100%**（300/300 实测） |
+| 板块资金流日历史 | push2his `/api/qt/stock/fflow/kline/get` | `secid=90.BKxxxx, klt=101, fields2=f51,f52`（f52=主力净流入，元） | ✅ **90. 前缀可用**（Claude 风险#4 解除） |
+| 板块日K | push2his `/api/qt/stock/kline/get` | `secid=90.BKxxxx, klt=101, fqt=1, f51-f57` | ⚠️ 当日 push2his 抖动（个股基线 1.600584 同样断连），与现有 `get_kline` 同一风险类，实现时验证 |
+| 概念板块（t:3，562 个） | clist `fs=m:90 t:3` | 同上 | ✅（v2 只展示，成分重叠不进打分） |
+
+**关键修正**：行业板块不是 Claude 估计的 86 个，而是 **496 个**——东财已切申万 2021 全分类（含 82 个 Ⅱ/Ⅲ 后缀的二级/三级名）。rank 为横截面百分位、与层级无关，设计不受影响；冷启动成本与小板块噪声见 §8。
+
+## 3. 算法
+
+板块得分（决策日 t，只用 ≤t 数据，横截面百分位 rank 抗量纲）：
+
+- `ret20` / `ret60`：板块 K 线 20/60 日涨幅
+- `flow20` = Σ f52(20日) / Σ 成交额(20日)，无量纲「20 日主力净买入强度」
+- `score_b = 0.6*rank(ret20) + 0.2*rank(ret60) + 0.2*rank(flow20)`，rank∈[0,1] 跨全部 496 板块
+
+个股倾斜（软、加性）：`pick_top` 排序前 `score += tilt * (score_b - 0.5)`，tilt 默认 0（关）/0.1（开）；无行业归属 → +0（中性）。
+加性而非乘性：分数可解释，倾斜量级 ±0.05（对现有 0.1~0.4 总分）是倾斜不是主导。
+集中度上限：`max_per_industry=3`，仅 tilt>0 生效（不改基线行为）。
+
+## 4. 集成点（函数级）
+
+- **market_data.py**
+  - `get_stock_list`：fields 加 f100，4 元组→5 元组（现有调用方取 `c[0]/c[1]`，天然兼容）
+  - `get_board_list()`：日缓存 `data_cache/board_list.json`（496 行，1 次请求）
+  - `get_board_kline(bk, days)`：复用 K 线 CSV 缓存，文件名 `kline_BKxxxx.csv`；冷启动 496 次一次性请求，之后日增 +1 bar
+  - `get_board_fflow(bk, days)`：同缓存模式
+- **新增 industry.py**
+  - `board_scores(as_of_date) -> {bk: {score, ret20, ret60, flow20}}`：每板块只取 ≤as_of_date 的 bar（与个股同口径，无前视）
+  - `code2industry()`：code → f100 行业名 → BK 码（经 board_list 映射）
+  - `apply_tilt(cands, tilt, max_per_industry)`
+- **strategy.py**：`pick_top(rows_map, date_index_fn, names=None, ind_scores=None, code2ind=None, tilt=0.1)` —— `ind_scores=None` 时行为与现状逐字节一致（已核实现有签名，strategy.py:128）
+- **backtest.py**：加 `--industry-tilt`（默认 0=关）；预计算按日 ind_scores 表传入 `pick_top`；`need_days` 放宽 `+60+40`；结果 json 记 `industry_tilt` 与 top2 行业持仓占比
+- **autotrader.py**：`autotrade.json` 加 `industry_tilt`(0.0)、`max_per_industry`(3)；`pick_candidates` 每次扫描算一次板块分，15:05 前剔除板块当日 bar（与个股口径一致）
+- **app.py**：`GET /api/industries`（top/bottom 10 + 分项 + 当前 tilt + 行业匹配率）；CLI `python3 app.py industries`
+
+## 5. 验证与验收
+
+1. 数据门槛：板块 K 线覆盖 ≥80%（496 中），f100 匹配率 ≥90%（今日实测 100%），否则中性兜底
+2. **同日 A/B**：baseline（tilt=0）与 tilt∈{0.05, 0.10} 同一天跑 120 日 IS + 150 日 OOS。注意：股票池是「今日市值前 300」，-9.1%/+22.5% 每天都在漂移，A/B 不能拿历史数字比，必须同日跑
+   通过线：OOS 收益 ≥ 基线-3pp 且回撤 ≥ 基线-3pp 且 PF ≥ 基线-0.15 → 生产默认 0.10；否则保持 0
+3. 消融：动量/资金流逐项拆，OOS 无贡献的项砍掉（沿用 ATR 消融做法，注释进 strategy.py）
+4. 窗口稳定性：20→{15,25}、60→{40,120}，top10 板块榜 rank 相关 ≥0.7，防调参过拟合
+5. 集中度：top2 行业持仓占比 ≤60%
+6. 人工核对：当前 top5 板块 vs 市场公认领涨方向（展示层参考）
+
+## 6. MVP 范围
+
+**v1（本次交付）**：t:2 行业板块；板块 K 线+资金流历史；0.6/0.2/0.2 打分；软加性倾斜（默认关）；`/api/industries` + CLI `industries`；`backtest --industry-tilt`；autotrade 开关 + 每行业上限
+**v2**：breadth（成分股 K 线口径）；概念板块（t:3）主题展示（只展示）；f100 每日快照（根治 as-of 映射前视）；硬过滤模式（只买 top-N 行业）；小板块成分数过滤；§7 LLM 前沿叙事
+
+## 7. Phase 2：LLM 前沿叙事（只展示，不进决策）
+
+- 本地 splash 27B（127.0.0.1:8000），不新增依赖
+- 输入：top10 板块 + 分项 + 东财要闻/政策要点（数据源实现时定，国内源优先）
+- 输出：`data/frontier_digest.json`（主题叙事 + 风险点 + 关注行业建议），web 卡片展示
+- 铁律：不进 strategy.py、不参与评分、不产生订单；只给人看
+- 触发：手动按钮 + 收盘后自动生成（盘前扫描用前一日 digest）
+
+## 8. 风险与对策（实证状态更新）
+
+1. **倾斜在已有动量策略上过拟合**（个股动量本就隐含行业动量，边际信息可能很薄）→ 默认关、参数≤3、同日 A/B + 消融 + 稳定性三重门
+2. **当前成分映射 + 板块指数历史被重算的前视**（f100 是今日映射，回测全历史都用它）→ 文档明示、单次回测内映射冻结；tilt 必须 IS 和 OOS 同时不劣化才上线；v2 f100 日快照根治
+3. **仓位向单一行业集中** → `max_per_industry=3` + 结果 json 报 top2 行业占比
+4. **新接口可用性/限流**（496 板块冷启动 > Claude 按 86 个的估算，约 5-15 分钟一次性）→ 复用现有「日缓存 + stale 兜底 + 并发」模式；fflow 若实现时再抖动，v1 退化为纯动量 0.8/0.2，资金流降 v2
+5. **f100 缺失/对不上** → 未匹配走中性分，匹配率展示在 `/api/industries`，<90% 视为数据异常提醒（今日实测 100%，同套申万分类）
+6. **小板块噪声**（三级行业如「摩托车」「种子」成分仅个位数）→ 其资金流/动量噪声大；rank 仍有定义、软倾斜量级小，可接受；v2 可选成分数≥10 过滤
+
+## 9. 实施清单（下次开工顺序）
+
+1. market_data.py：4 处改动/新增（f100、board_list、board_kline、board_fflow），跑通一次数据验证
+2. industry.py：board_scores / code2industry / apply_tilt + 前视单测（as_of_date 截断验证）
+3. strategy.py：pick_top 扩展；**跑一次现有基线回测确认逐字节不变**
+4. backtest.py：`--industry-tilt` + 按日 ind_scores 预计算
+5. autotrader.py：配置项 + 每行业上限逻辑
+6. app.py：`/api/industries` + CLI `industries` + web 卡片
+7. 同日 A/B（baseline vs 0.05 vs 0.10，120d IS + 150d OOS）→ 定生产默认值
+8. commit + README 更新（新模块说明 + 数据口径声明：申万 496 分类、f100 映射、as-of 限制）
+
+## 10. 分歧记录（元芳 × Claude）
+
+- Claude 估计 86 个行业板块 → 实测 **496**（申万全分类）；设计因 rank 横截面而稳健，但冷启动成本、小板块噪声已显式补进 §2/§8
+- Claude 建议 breadth 放 v2 → 修正：板块级涨跌家数（f104/f105）随列表接口免费拿到，**展示层 v1 就带**；成分股 K 线口径的 breadth 仍 v2
+- 双方一致：加性非乘性、默认关、同日 A/B、max_per_industry、LLM 只展示
