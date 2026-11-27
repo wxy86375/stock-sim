@@ -80,28 +80,43 @@ def get_stock_list(limit=250, force=False):
 
     rows = []
     pn = 1
-    while len(rows) < limit:
-        r = _get("http://push2.eastmoney.com/api/qt/clist/get", params={
-            "pn": pn, "pz": min(150, limit), "po": 1, "np": 1, "fltt": 2, "invt": 2,
-            "fid": "f20",
-            "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23",
-            "fields": "f12,f14,f2,f20,f100",
-        })
-        data = r.json().get("data") or {}
-        diff = data.get("diff") or []
-        if isinstance(diff, dict):
-            diff = list(diff.values())
-        if not diff:
-            break
-        for it in diff:
-            code, name, price, mcap = str(it["f12"]), str(it["f14"]), it.get("f2"), it.get("f20")
-            ind = it.get("f100")
-            ind = ind if isinstance(ind, str) and ind else ""
-            if len(code) == 6 and code.isdigit() and isinstance(mcap, (int, float)):
-                rows.append([code, name, price, mcap, ind])
-        pn += 1
-        if pn > 5:
-            break
+    try:
+        while len(rows) < limit:
+            r = _get("http://push2.eastmoney.com/api/qt/clist/get", params={
+                "pn": pn, "pz": min(150, limit), "po": 1, "np": 1, "fltt": 2, "invt": 2,
+                "fid": "f20",
+                "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23",
+                "fields": "f12,f14,f2,f20,f100",
+            })
+            data = r.json().get("data") or {}
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            if not diff:
+                break
+            for it in diff:
+                code, name, price, mcap = str(it["f12"]), str(it["f14"]), it.get("f2"), it.get("f20")
+                ind = it.get("f100")
+                ind = ind if isinstance(ind, str) and ind else ""
+                if len(code) == 6 and code.isdigit() and isinstance(mcap, (int, float)):
+                    rows.append([code, name, price, mcap, ind])
+            pn += 1
+            if pn > 5:
+                break
+    except Exception:  # noqa: BLE001  网络抖动 → 旧缓存兜底（stale 兜底，与 K线同模式）
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    obj = json.load(f)
+                old = obj.get("rows") or []
+                if obj.get("v") == 2 and old:
+                    print("[stale] 股票列表网络失败，回退旧缓存(%d行, %s)"
+                          % (len(old), obj.get("date")))
+                    return [tuple(list(r) + [""] * (5 - len(r)))[:5]
+                            for r in old[:limit]]
+            except Exception:  # noqa: BLE001
+                pass
+        raise
 
     with open(path, "w") as f:
         json.dump({"v": 2, "date": today, "rows": rows}, f)

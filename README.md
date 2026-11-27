@@ -13,7 +13,7 @@ python3 app.py         # ② start web UI at http://127.0.0.1:8765
 ## Features
 
 - **Web dashboard**: live portfolio valuation, backtest statistics with equity curve, factor-based picks with per-stock buy rationale, one-click paper buy/sell, trailing-stop check
-- **Industry frontier overlay**: cross-sectional ranking of all 496 Shenwan industry boards (momentum + main-fund-flow), optional buy-side tilt (`--industry-tilt`) and per-industry position cap (`max_per_industry`) — off by default until it passes the A/B gate
+- **Industry frontier overlay**: cross-sectional ranking of all 496 Shenwan industry boards (momentum + main-fund-flow), optional buy-side tilt (`--industry-tilt`) and per-industry position cap (`max_per_industry`) — passed the IS/OOS A/B gate on 2026-11-27, production default `tilt=0.5`
 - **CLI** (no browser needed): `picks` / `status` / `buy <code>` / `sell <code>` / `stopcheck` / `industries`
 - **Backtester**: long-window backtests with commission + stamp-duty modeling, out-of-sample validation, parameter comparison
 - **Transparent, auditable strategy** — every rule is plain code, no black box
@@ -40,8 +40,8 @@ python3 app.py         # ② start web UI at http://127.0.0.1:8765
 Optional overlay that ranks **all 496 Shenwan (申万) industry boards** cross-sectionally, then tilts stock picks toward the leading industries. Design & data validation: `docs/industry-frontier-plan.md`.
 
 - **Score** (per board, daily): `0.6 × rank(20d momentum) + 0.2 × rank(60d momentum) + 0.2 × rank(main-fund net inflow)` — cross-sectional percentile over all boards, no lookahead (as-of cutoff; verified by unit test)
-- **Buy-side tilt** (additive, non-multiplicative): `adjusted_score = stock_factor_score + tilt × board_percentile`, applied inside `pick_top` before ranking; `tilt=0` (default) is byte-identical to the original strategy
-- **Risk guards**: `max_per_industry` (default 3 — max N slots per industry) and the A/B gate: a tilt value only ships as default if it passes `OOS return ≥ baseline − 3pp AND OOS max-DD ≥ baseline − 3pp AND PF ≥ baseline − 0.15` on 150d out-of-sample, with IS(120d)/OOS(150d) both reported (`scripts/run_ab.py`)
+- **Buy-side tilt** (additive, non-multiplicative): `adjusted_score = stock_factor_score + tilt × (board_percentile − 0.5)`, applied inside `pick_top` before ranking; `tilt=0` is byte-identical to the original strategy
+- **Risk guards**: `max_per_industry` (default 3 — max N slots per industry) and the A/B gate: a tilt value only ships as default if it passes `OOS return ≥ baseline − 3pp AND OOS max-DD ≥ baseline − 3pp AND PF ≥ baseline − 0.15` on 150d out-of-sample, with IS(120d)/OOS(150d) both reported (`scripts/run_ab.py`). **2026-11-27 verdict**: grid {0.05, 0.10} was byte-identical to baseline (factor scale 0.1–0.7), so the grid widened to {0.25, 0.50}: tilt 0.50 passed (OOS −23.52% vs baseline −21.79%, DD −32.28% vs −32.96%), tilt 0.25 failed (DD −40.96%) → **production default `industry_tilt=0.5`** (data/autotrade.json, re-read on every scan). Caveat: n=8–9 sells, 0% win rate on all variants — re-validate once multi-year history is available
 - **Data**: Eastmoney board K-lines (`90.BKxxxx`, ~100 bars, one-time cold start ≈ 5–15 min) + board fund-flow (`fflow/kline/get`), cached in `data_cache/` and refreshed daily by `scripts/fetch_boards.py` (multi-round retry; writes a `.fetching` sentinel so other processes read cache-only while a backfill runs)
 - **Usage**:
   ```bash
@@ -83,4 +83,4 @@ stock-sim/
 
 ---
 
-中文摘要：A股多因子选股 + 历史回测 + 百万虚拟资金模拟盘。仅依赖 flask + requests。选股四条件（多头排列/动量/量能/低波），卖出用网格扫描+样本外验证选定的移动止损（0.91/0.88）。近120日回测 −9.1%（胜率45.5%），样本外150日 +22.5%。可选「行业前沿」叠加：496申万行业横截面打分（动量0.8/资金流0.2），买入端软倾斜+每行业限仓，默认关闭，须过IS/OOS A/B闸门才启用（详见「Industry frontier」节与 docs/industry-frontier-plan.md）。
+中文摘要：A股多因子选股 + 历史回测 + 百万虚拟资金模拟盘。仅依赖 flask + requests。选股四条件（多头排列/动量/量能/低波），卖出用网格扫描+样本外验证选定的移动止损（0.91/0.88）。近120日回测 −9.1%（胜率45.5%），样本外150日 +22.5%。可选「行业前沿」叠加：496申万行业横截面打分（动量0.8/资金流0.2），买入端软倾斜+每行业限仓，2026-11-27 通过 IS/OOS A/B 闸门后生产默认 tilt=0.5（详见「Industry frontier」节与 docs/industry-frontier-plan.md）。

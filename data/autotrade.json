@@ -3,7 +3,7 @@
  "max_positions": 10,
  "check_sec": 30,
  "buy_interval_min": 5,
- "industry_tilt": 0.0,
+ "industry_tilt": 0.5,
  "max_per_industry": 3,
  "last_buy_ts": 1795664958.5611389
 }
