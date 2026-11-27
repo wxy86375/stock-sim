@@ -84,16 +84,31 @@
 
 ## 9. 实施清单（下次开工顺序）
 
-1. market_data.py：4 处改动/新增（f100、board_list、board_kline、board_fflow），跑通一次数据验证
-2. industry.py：board_scores / code2industry / apply_tilt + 前视单测（as_of_date 截断验证）
-3. strategy.py：pick_top 扩展；**跑一次现有基线回测确认逐字节不变**
-4. backtest.py：`--industry-tilt` + 按日 ind_scores 预计算
-5. autotrader.py：配置项 + 每行业上限逻辑
-6. app.py：`/api/industries` + CLI `industries` + web 卡片
-7. 同日 A/B（baseline vs 0.05 vs 0.10，120d IS + 150d OOS）→ 定生产默认值
-8. commit + README 更新（新模块说明 + 数据口径声明：申万 496 分类、f100 映射、as-of 限制）
+1. ~~market_data.py：4 处改动/新增（f100、board_list、board_kline、board_fflow），跑通一次数据验证~~ ✅
+2. ~~industry.py：board_scores / code2industry / apply_tilt + 前视单测（as_of_date 截断验证）~~ ✅（`scores_at(as_of)` 只用 ≤as_of 的 bar；`offline` 模式供回填期只读）
+3. ~~strategy.py：pick_top 扩展；跑一次现有基线回测确认逐字节不变~~ ✅（`ind_score/tilt` 参数，tilt=0 时不传 ind_score → 原行为）
+4. ~~backtest.py：`--industry-tilt` + 按日 ind_scores 预计算~~ ✅（每决策日调 `scores_at`，实例内按日缓存；持仓期行业限仓）
+5. ~~autotrader.py：配置项 + 每行业上限逻辑~~ ✅
+6. ~~app.py：`/api/industries` + CLI `industries` + web 卡片~~ ✅（10分钟进程缓存；回填期自动离线只读）
+7. 同日 A/B（baseline vs 0.05 vs 0.10，120d IS + 150d OOS）→ 定生产默认值　⏳ `scripts/run_ab.py` 就绪，待板块K线补齐
+8. commit + README 更新（新模块说明 + 数据口径声明：申万 496 分类、f100 映射、as-of 限制）　🔶 commit b4b0ee7 已提交，README 待补
 
-## 10. 分歧记录（元芳 × Claude）
+## 10. 实施进展（2026-11-27 夜）
+
+- **基线 120 日回测**（2026-06-04~11-27，250池，max_pos=3，成本止损0.91/峰值回撤止损）：
+  **收益 -10.73%，最大回撤 -20.85%，10买/7卖，胜率 0%，PF 0，平均持仓 20.4 天**。
+  7 笔卖出全部触发移动止损（高点回撤）——该区间策略信号稀疏且多为假突破，基线本身偏弱，
+  这抬高了行业倾斜的「通过线」相对价值，A/B 结果需结合样本量（n=7 卖出）谨慎解读。
+- **数据回填阻塞**：21:45 起东财 `kline/get` 端点整站故障（push2/push2his/push2delay 三主机、
+  http/https、板块/个股、各种 beg/end/lmt 参数全部 RemoteDisconnected 秒断），
+  而 `fflow/kline/get` 正常 → 资金流 496/496 已齐，板块K线 0/496。
+  `fetch_boards.py` 8 轮×90s 自动重试中，端点恢复后一轮补齐（~5分钟）。
+- **哨兵机制验证**：回填进程写 `data_cache/.fetching`，app.py/backtest.py 检测后自动
+  BoardUniverse(offline=True) 只读本地缓存，避免双进程并发写坏缓存文件。
+- **前端 schema 对齐**：backtest.py 结果补齐 wins/losses/avg_loss_pct/avg_hold_days/
+  total_return_pct，equity_curve 改 [date, value] 对（此前 Web 回测卡片读不到字段）。
+
+## 11. 分歧记录（元芳 × Claude）
 
 - Claude 估计 86 个行业板块 → 实测 **496**（申万全分类）；设计因 rank 横截面而稳健，但冷启动成本、小板块噪声已显式补进 §2/§8
 - Claude 建议 breadth 放 v2 → 修正：板块级涨跌家数（f104/f105）随列表接口免费拿到，**展示层 v1 就带**；成分股 K 线口径的 breadth 仍 v2
