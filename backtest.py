@@ -28,7 +28,7 @@ FEE_BUY, FEE_SELL = 0.00025, 0.00075   # 佣金(买/卖) + 印花税(卖)
 
 def run(days=120, n_stocks=250, max_pos=3, capital=1_000_000.0,
         cost_stop=None, peak_stop=None, atr_mult=None,
-        industry_tilt=0.0, max_per_ind=3):
+        industry_tilt=0.0, max_per_ind=3, industry_weights=None):
     if cost_stop is None:
         cost_stop = st.COST_STOP
     if peak_stop is None:
@@ -47,7 +47,8 @@ def run(days=120, n_stocks=250, max_pos=3, capital=1_000_000.0,
         print("[1.5] 加载行业板块数据(前沿评分，首次冷启动需拉496板块K线+资金流)...")
         # 板块回填进程运行期间(sentinel存在)走离线只读缓存，避免并发写冲突
         _sent = os.path.join(BASE, "data_cache", ".fetching")
-        uni = ind_mod.BoardUniverse(offline=os.path.exists(_sent))
+        uni = ind_mod.BoardUniverse(offline=os.path.exists(_sent),
+                                    weights=industry_weights)
         code2bk = uni.code_industry({c[0]: (c[4] if len(c) > 4 else "") for c in pool})
         n_map = sum(1 for v in code2bk.values() if v)
         print("     个股→行业映射: %d/%d (%.1f%%)" % (n_map, len(codes), 100.0 * n_map / max(1, len(codes))))
@@ -187,7 +188,9 @@ def run(days=120, n_stocks=250, max_pos=3, capital=1_000_000.0,
         "params": {"days": days, "n_stocks": n_stocks, "max_pos": max_pos,
                    "cost_stop": cost_stop, "peak_stop": peak_stop,
                    "atr_mult": atr_mult,
-                   "industry_tilt": industry_tilt, "max_per_industry": max_per_ind},
+                   "industry_tilt": industry_tilt, "max_per_industry": max_per_ind,
+                   "industry_weights": (list(industry_weights)
+                                        if industry_weights else None)},
         "period": [test_dates[0], test_dates[-1]],
         "n_days": len(test_dates),
         "capital": capital,

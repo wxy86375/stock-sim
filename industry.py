@@ -7,11 +7,13 @@
   - 板块K线 secid=90.BKxxxx（fqt=1）；资金流 fflow/kline/get 同 90. 前缀（f52=主力净流入,元）
 
 板块得分（决策日 t，只用 ≤t 的 bar，无前视）：
-  score_b = 0.6*rank(ret20) + 0.2*rank(ret60) + 0.2*rank(flow20)
+  score_b = 0.75*rank(ret20) + 0.25*rank(ret60)
   ret20/ret60: 板块20/60日涨幅
-  flow20: Σ主力净流入(20日)/Σ成交额(20日)，无量纲"20日主力净买入强度"
   rank 为全部板块横截面百分位 [0,1]；缺失项按中性 0.5 计。
   数据不足的板块 score=None（不参与倾斜）。
+  历史：原设计 0.6*rank(ret20)+0.2*rank(ret60)+0.2*rank(flow20)，2026-11-27 消融
+  判定资金流分项 OOS 无贡献后砍除（WEIGHTS 注释有依据），flow20 仍在 scores_at
+  输出中供展示层使用。
 
 已知口径限制（文档明示）：个股→行业映射用当日 f100 作用于全历史回测；
 板块指数历史由东财按当前成分维护。v2 计划以 f100 每日快照根治。
@@ -22,7 +24,11 @@ import os
 import market_data as md
 
 NEED_DAYS = 300                  # 板块数据回取深度（60日窗口 + 回测起点余量）
-WEIGHTS = (0.6, 0.2, 0.2)        # (ret20, ret60, flow20)
+# 生产权重 2026-11-27 消融定稿（OOS 150d, tilt=0.5, 见 docs/industry-frontier-plan.md §10）:
+#   full(0.6,0.2,0.2) -23.52% / 砍资金流(0.75,0.25,0.0) -21.45%（收益+2.07pp、回撤+1.24pp）
+#   → 资金流分项无 OOS 贡献，按 §5-3 消融规则砍除；fflow 数据管道保留（展示层仍用）。
+#   窗口稳定性（§5-4）：20→{15,25}×60→{40,120} 全组合 Spearman 0.743~0.990 ≥ 0.7，通过。
+WEIGHTS = (0.75, 0.25, 0.0)      # (ret20, ret60, flow20)
 W_SHORT, W_LONG = 20, 60
 
 
@@ -53,10 +59,15 @@ class BoardUniverse:
     当日重复构造实例基本零网络开销。
     """
 
-    def __init__(self, days=NEED_DAYS, quiet=False, offline=False):
+    def __init__(self, days=NEED_DAYS, quiet=False, offline=False,
+                 weights=None, short_win=None, long_win=None):
         """offline=True 时只读本地文件缓存、不发网络请求（用于回填进程运行期间，
-        避免两个进程并发写同一份缓存文件）。"""
+        避免两个进程并发写同一份缓存文件）。
+        weights/short_win/long_win 可注入（消融与窗口稳定性验证用），默认=模块常量。"""
         self.quiet = quiet
+        self.WEIGHTS = tuple(weights) if weights else WEIGHTS
+        self.W_SHORT = int(short_win) if short_win else W_SHORT
+        self.W_LONG = int(long_win) if long_win else W_LONG
         bl = md.get_board_list()
         self.name2bk = {name: bk for bk, name, *_ in bl}
         self.bk2name = {bk: name for bk, name, *_ in bl}
@@ -105,7 +116,7 @@ class BoardUniverse:
         last_idx = {}
         for bk, arr in self._kl.items():
             j = bisect.bisect_right([t[0] for t in arr], as_of_date) - 1
-            if j >= W_LONG + 1:
+            if j >= self.W_LONG + 1:
                 last_idx[bk] = j
         if not last_idx:
             self._cache[as_of_date] = {bk: None for bk in self.bk2name}
@@ -114,20 +125,20 @@ class BoardUniverse:
         ret20, ret60, flow20 = {}, {}, {}
         for bk, j in last_idx.items():
             arr = self._kl[bk]
-            c_j, c_s, c_l = arr[j][1], arr[j - W_SHORT][1], arr[j - W_LONG][1]
+            c_j, c_s, c_l = arr[j][1], arr[j - self.W_SHORT][1], arr[j - self.W_LONG][1]
             if c_s > 0:
                 ret20[bk] = c_j / c_s - 1.0
             if c_l > 0:
                 ret60[bk] = c_j / c_l - 1.0
             ff = self._ff.get(bk)
-            if not ff or len(ff) < W_SHORT:
+            if not ff or len(ff) < self.W_SHORT:
                 continue
             fj = bisect.bisect_right([t[0] for t in ff], as_of_date) - 1
-            if fj < W_SHORT - 1:
+            if fj < self.W_SHORT - 1:
                 continue
-            kamt = {t[0]: t[2] for t in arr[j - W_SHORT: j + 1]}
+            kamt = {t[0]: t[2] for t in arr[j - self.W_SHORT: j + 1]}
             num = den = 0.0
-            for dt, net in ff[fj - W_SHORT + 1: fj + 1]:
+            for dt, net in ff[fj - self.W_SHORT + 1: fj + 1]:
                 num += net
                 den += kamt.get(dt, 0.0)
             if den > 0:
@@ -142,9 +153,9 @@ class BoardUniverse:
                 out[bk] = None
                 continue
             out[bk] = {
-                "score": round(WEIGHTS[0] * r20.get(ret20[bk], 0.5)
-                               + WEIGHTS[1] * r60.get(ret60[bk], 0.5)
-                               + WEIGHTS[2] * rf.get(flow20.get(bk), 0.5), 4),
+                "score": round(self.WEIGHTS[0] * r20.get(ret20[bk], 0.5)
+                               + self.WEIGHTS[1] * r60.get(ret60[bk], 0.5)
+                               + self.WEIGHTS[2] * rf.get(flow20.get(bk), 0.5), 4),
                 "ret20": ret20.get(bk),
                 "ret60": ret60.get(bk),
                 "flow20": flow20.get(bk),
