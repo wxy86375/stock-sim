@@ -13,7 +13,8 @@ python3 app.py         # ② start web UI at http://127.0.0.1:8765
 ## Features
 
 - **Web dashboard**: live portfolio valuation, backtest statistics with equity curve, factor-based picks with per-stock buy rationale, one-click paper buy/sell, trailing-stop check
-- **CLI** (no browser needed): `picks` / `status` / `buy <code>` / `sell <code>` / `stopcheck`
+- **Industry frontier overlay**: cross-sectional ranking of all 496 Shenwan industry boards (momentum + main-fund-flow), optional buy-side tilt (`--industry-tilt`) and per-industry position cap (`max_per_industry`) — off by default until it passes the A/B gate
+- **CLI** (no browser needed): `picks` / `status` / `buy <code>` / `sell <code>` / `stopcheck` / `industries`
 - **Backtester**: long-window backtests with commission + stamp-duty modeling, out-of-sample validation, parameter comparison
 - **Transparent, auditable strategy** — every rule is plain code, no black box
 
@@ -34,22 +35,43 @@ python3 app.py         # ② start web UI at http://127.0.0.1:8765
 
 **Costs**: commission 0.025% (both sides) + stamp duty 0.075% (sell side).
 
+## Industry frontier (行业前沿)
+
+Optional overlay that ranks **all 496 Shenwan (申万) industry boards** cross-sectionally, then tilts stock picks toward the leading industries. Design & data validation: `docs/industry-frontier-plan.md`.
+
+- **Score** (per board, daily): `0.6 × rank(20d momentum) + 0.2 × rank(60d momentum) + 0.2 × rank(main-fund net inflow)` — cross-sectional percentile over all boards, no lookahead (as-of cutoff; verified by unit test)
+- **Buy-side tilt** (additive, non-multiplicative): `adjusted_score = stock_factor_score + tilt × board_percentile`, applied inside `pick_top` before ranking; `tilt=0` (default) is byte-identical to the original strategy
+- **Risk guards**: `max_per_industry` (default 3 — max N slots per industry) and the A/B gate: a tilt value only ships as default if it passes `OOS return ≥ baseline − 3pp AND OOS max-DD ≥ baseline − 3pp AND PF ≥ baseline − 0.15` on 150d out-of-sample, with IS(120d)/OOS(150d) both reported (`scripts/run_ab.py`)
+- **Data**: Eastmoney board K-lines (`90.BKxxxx`, ~100 bars, one-time cold start ≈ 5–15 min) + board fund-flow (`fflow/kline/get`), cached in `data_cache/` and refreshed daily by `scripts/fetch_boards.py` (multi-round retry; writes a `.fetching` sentinel so other processes read cache-only while a backfill runs)
+- **Usage**:
+  ```bash
+  python3 backtest.py --industry-tilt 0.05   # A/B variant
+  python3 app.py industries                  # live frontier + portfolio exposure (also GET /api/industries, Web 行业前沿 card)
+  python3 scripts/run_ab.py                  # IS+OOS grid, auto pass/fail verdict, archived to data/backtest_ab/
+  ```
+- **Known limits**: industry membership is a current snapshot (f100) applied to history — acceptable for a soft tilt, not for point-in-time research; small boards (single-digit constituents) are noisier, mitigated by the rank cross-section; the LLM dashboard card is display-only and never enters signals
+
 ## Data sources
 
 | Use | Endpoint | Notes |
 | --- | --- | --- |
 | Real-time quotes | qt.gtimg.cn (Tencent) | ~3–5 s delay, free, no auth |
 | Historical K-line / stock list | push2.eastmoney.com (Eastmoney) | forward-adjusted daily bars; local cache in `data_cache/` (day-valid) |
+| Industry board K-line / fund-flow / f100 membership | push2his/push2.eastmoney.com (Eastmoney) | `90.BKxxxx` secids; ~100 bars + ~100 fund-flow days; daily refresh by `scripts/fetch_boards.py` |
 
 ## Architecture
 
 ```
 stock-sim/
 ├── market_data.py   # data layer: real-time + historical, caching, concurrent fetch
+├── industry.py      # industry frontier: board scores (momentum+fund-flow), f100 mapping, tilt
 ├── strategy.py      # multi-factor screening + exit rules (pure Python, no numpy)
 ├── backtest.py      # backtest engine → data/backtest_result.json
 ├── portfolio.py     # paper account: trades/valuation/stops, persisted to data/portfolio.json
-└── app.py           # Flask web UI + CLI entry
+├── app.py           # Flask web UI + CLI entry
+└── scripts/
+    ├── fetch_boards.py  # one-time / daily board data backfill (retry + .fetching sentinel)
+    └── run_ab.py        # IS/OOS A/B grid: baseline vs industry tilt, auto verdict
 ```
 
 ## Known limitations
@@ -61,4 +83,4 @@ stock-sim/
 
 ---
 
-中文摘要：A股多因子选股 + 历史回测 + 百万虚拟资金模拟盘。仅依赖 flask + requests。选股四条件（多头排列/动量/量能/低波），卖出用网格扫描+样本外验证选定的移动止损（0.91/0.88）。近120日回测 −9.1%（胜率45.5%），样本外150日 +22.5%。
+中文摘要：A股多因子选股 + 历史回测 + 百万虚拟资金模拟盘。仅依赖 flask + requests。选股四条件（多头排列/动量/量能/低波），卖出用网格扫描+样本外验证选定的移动止损（0.91/0.88）。近120日回测 −9.1%（胜率45.5%），样本外150日 +22.5%。可选「行业前沿」叠加：496申万行业横截面打分（动量0.8/资金流0.2），买入端软倾斜+每行业限仓，默认关闭，须过IS/OOS A/B闸门才启用（详见「Industry frontier」节与 docs/industry-frontier-plan.md）。
