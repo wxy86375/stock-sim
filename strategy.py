@@ -125,11 +125,15 @@ def compute_signal(rows, i, name=None, code=None):
     return score, reason
 
 
-def pick_top(rows_map, date_index_fn, names=None):
+def pick_top(rows_map, date_index_fn, names=None, ind_score=None, tilt=0.0):
     """date_index_fn(code)->当日bar下标(或None)。返回按得分降序的 [(code, score, reason)]
 
     names: {code: name} 可选，传入则启用ST/退市过滤。
+    ind_score: {code: 板块得分[0,1]} 可选；tilt>0 且板块得分非 None 时
+        score += tilt*(板块得分-0.5)（行业前沿软倾斜，加性、±tilt/2 量级）。
+        ind_score=None 或 tilt=0 时行为与原版完全一致。
     """
+    do_tilt = bool(tilt) and ind_score is not None
     cands = []
     for code, rows in rows_map.items():
         i = date_index_fn(code)
@@ -137,7 +141,13 @@ def pick_top(rows_map, date_index_fn, names=None):
             continue
         sig = compute_signal(rows, i, name=(names or {}).get(code), code=code)
         if sig:
-            cands.append((code, sig[0], sig[1]))
+            score, reason = sig
+            if do_tilt:
+                bs = ind_score.get(code)
+                if bs is not None:
+                    score += tilt * (bs - 0.5)
+                    reason = reason + "; 行业%.2f" % bs
+            cands.append((code, score, reason))
     cands.sort(key=lambda x: -x[1])
     return cands
 

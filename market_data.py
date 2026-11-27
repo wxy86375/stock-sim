@@ -2,6 +2,8 @@
 """行情数据模块：实时行情(腾讯) + 历史K线/股票列表(东方财富)，带本地缓存。"""
 import json
 import os
+import random
+import re as _re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -11,6 +13,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, "data_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+# 东财行情主机（互为镜像，网络抖动时故障切换）
+_EM_HOSTS = ("push2.eastmoney.com", "push2his.eastmoney.com", "push2delay.eastmoney.com")
+_GOOD_HOST: list = [None]
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36",
     "Referer": "https://quote.eastmoney.com/",
@@ -19,15 +25,32 @@ HEADERS = {
 
 def _get(url, params=None, retries=2, timeout=10):
     last = None
-    for i in range(retries + 1):
-        try:
-            r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
-            if r.status_code == 200 and r.text.strip():
-                return r
-            last = RuntimeError("HTTP %s" % r.status_code)
-        except Exception as e:  # noqa: BLE001
-            last = e
-        time.sleep(0.4 * (i + 1))
+    # 东财多主机故障切换：push2/push2his/push2delay 网络抖动时轮流挂，
+    # 从上次成功的主机开始试，成功后记忆，减少无效重试。
+    m = _re.match(r"^(http://)([^/]+)(/.*)$", url)
+    if m and m.group(2) in _EM_HOSTS:
+        variants = ["%s%s%s" % (m.group(1), h, m.group(3)) for h in _EM_HOSTS]
+        if url in variants:
+            variants.remove(url)
+        variants.insert(0, url)
+        if _GOOD_HOST[0] in variants:
+            gi = variants.index(_GOOD_HOST[0])
+            variants = variants[gi:] + variants[:gi]
+    else:
+        variants = [url]
+    for v in variants:
+        for i in range(retries + 1):
+            try:
+                r = requests.get(v, params=params, headers=HEADERS, timeout=timeout)
+                if r.status_code == 200 and r.text.strip():
+                    h = v.split("/")[2]
+                    if h in _EM_HOSTS:
+                        _GOOD_HOST[0] = h
+                    return r
+                last = RuntimeError("HTTP %s" % r.status_code)
+            except Exception as e:  # noqa: BLE001
+                last = e
+            time.sleep(0.5 * (i + 1) + random.random() * 0.3)
     raise last
 
 
@@ -39,15 +62,19 @@ def secid(code):
 # ---------------------------------------------------------------- 股票列表
 
 def get_stock_list(limit=250, force=False):
-    """按总市值排序取前N只A股（沪深主板+创业板+科创板），返回 [(code,name,mktcap_yuan)]"""
+    """按总市值排序取前N只A股（沪深主板+创业板+科创板）。
+    返回 [(code, name, price, mktcap_yuan, industry)]，industry=申万行业名(f100，与东财行业板块同名)。"""
     path = os.path.join(CACHE_DIR, "stock_list.json")
     today = time.strftime("%Y-%m-%d")
     if not force and os.path.exists(path):
         try:
             with open(path) as f:
                 obj = json.load(f)
-            if obj.get("date") == today and len(obj["rows"]) >= limit * 0.8:
-                return [tuple(r) for r in obj["rows"][:limit]]
+            if obj.get("date") == today and obj.get("v") == 2 and len(obj["rows"]) >= limit * 0.8:
+                out = []
+                for r in obj["rows"][:limit]:
+                    out.append(tuple(list(r) + [""] * (5 - len(r)))[:5])
+                return out
         except Exception:  # noqa: BLE001
             pass
 
@@ -58,22 +85,26 @@ def get_stock_list(limit=250, force=False):
             "pn": pn, "pz": min(150, limit), "po": 1, "np": 1, "fltt": 2, "invt": 2,
             "fid": "f20",
             "fs": "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23",
-            "fields": "f12,f14,f2,f20",
+            "fields": "f12,f14,f2,f20,f100",
         })
         data = r.json().get("data") or {}
-        batch = data.get("diff") or []
-        if not batch:
+        diff = data.get("diff") or []
+        if isinstance(diff, dict):
+            diff = list(diff.values())
+        if not diff:
             break
-        for it in batch:
+        for it in diff:
             code, name, price, mcap = str(it["f12"]), str(it["f14"]), it.get("f2"), it.get("f20")
+            ind = it.get("f100")
+            ind = ind if isinstance(ind, str) and ind else ""
             if len(code) == 6 and code.isdigit() and isinstance(mcap, (int, float)):
-                rows.append([code, name, price, mcap])
+                rows.append([code, name, price, mcap, ind])
         pn += 1
         if pn > 5:
             break
 
     with open(path, "w") as f:
-        json.dump({"date": today, "rows": rows}, f)
+        json.dump({"v": 2, "date": today, "rows": rows}, f)
     return [tuple(r) for r in rows[:limit]]
 
 
@@ -131,18 +162,23 @@ def _read_kline_file(path):
         return {}, []
 
 
-def get_kline(code, days=600, force=False):
-    """前复权日K。返回 list[dict]: date/open/close/high/low/volume(手)/amount(元)，按日期升序"""
-    path = os.path.join(CACHE_DIR, "kline_%s.csv" % code)
+def _kline(sid, fname, days, force, cache_check=None):
+    """按secid抓日K并落盘缓存（存全历史，返回最近days根）。返回 list[dict] 日期升序。
+
+    cache_check(meta, rows)->bool 决定缓存有效期：个股用 _kline_cache_valid（盘中1小时，严格）；
+    板块用 _board_cache_ok（盘中旧缓存即可）。网络失败时回退旧缓存(>=80根)后raise。
+    """
+    path = os.path.join(CACHE_DIR, fname)
     today = time.strftime("%Y-%m-%d")
     if not force and os.path.exists(path):
         meta, rows = _read_kline_file(path)
-        if _kline_cache_valid(meta) and rows:
+        valid = cache_check(meta, rows) if cache_check is not None else _kline_cache_valid(meta)
+        if valid and rows:
             return rows[-days:]
 
     try:
         r = _get("http://push2his.eastmoney.com/api/qt/stock/kline/get", params={
-            "secid": secid(code),
+            "secid": sid,
             "fields1": "f1,f2,f3",
             "fields2": "f51,f52,f53,f54,f55,f56,f57",
             "klt": 101, "fqt": 1, "beg": 0, "end": 20500101,
@@ -169,6 +205,165 @@ def get_kline(code, days=600, force=False):
             f.write("%s,%s,%s,%s,%s,%s,%s\n" % (x["date"], x["open"], x["close"],
                                                  x["high"], x["low"], x["volume"], x["amount"]))
     return rows[-days:]
+
+
+def get_kline(code, days=600, force=False):
+    """前复权日K。返回 list[dict]: date/open/close/high/low/volume(手)/amount(元)，日期升序"""
+    return _kline(secid(code), "kline_%s.csv" % code, days, force)
+
+
+def _board_cache_ok(meta, rows):
+    """板块K线缓存有效性（比个股宽松）：15:05前调用方统一剥离当日未完成bar，
+    故盘中旧缓存即可用；收盘后要求当日抓过且末bar为当日，确保含今天完整bar。"""
+    if not rows:
+        return False
+    today = time.strftime("%Y-%m-%d")
+    if not market_closed_today():
+        return True
+    return meta.get("date") == today and rows[-1]["date"] == today
+
+
+def get_board_kline(bk, days=600, force=False):
+    """板块指数日K（secid=90.BKxxxx）。缓存有效性见 _board_cache_ok。"""
+    return _kline("90." + bk, "kline_%s.csv" % bk, days, force, cache_check=_board_cache_ok)
+
+
+def get_board_list(force=False):
+    """东财行业板块列表（t:2，申万2021全分类约496个板块）。
+    返回 [(bk, name, chg_pct, up_n, down_n, leader, leader_chg)]。每日缓存。"""
+    path = os.path.join(CACHE_DIR, "board_list.json")
+    today = time.strftime("%Y-%m-%d")
+    if not force and os.path.exists(path):
+        try:
+            with open(path) as f:
+                obj = json.load(f)
+            if obj.get("date") == today and len(obj.get("rows", [])) >= 100:
+                return [tuple(r) for r in obj["rows"]]
+        except Exception:  # noqa: BLE001
+            pass
+
+    rows, pn = [], 1
+    while True:
+        r = _get("http://push2.eastmoney.com/api/qt/clist/get", params={
+            "pn": pn, "pz": 100, "po": 1, "np": 1, "fltt": 2, "invt": 2,
+            "fid": "f12", "fs": "m:90 t:2",
+            "fields": "f12,f14,f3,f104,f105,f128,f136",
+        })
+        data = r.json().get("data") or {}
+        diff = data.get("diff") or []
+        if isinstance(diff, dict):
+            diff = list(diff.values())
+        if not diff:
+            break
+        for it in diff:
+            rows.append([str(it.get("f12", "")), str(it.get("f14", "")),
+                         it.get("f3"), it.get("f104"), it.get("f105"),
+                         str(it.get("f128", "")), it.get("f136")])
+        if len(diff) < 100 or pn > 8:
+            break
+        pn += 1
+
+    with open(path, "w") as f:
+        json.dump({"date": today, "rows": rows}, f)
+    return [tuple(r) for r in rows]
+
+
+def _read_fflow_file(path):
+    try:
+        with open(path) as f:
+            head = f.readline().strip()
+        meta = json.loads(head) if head.startswith("{") else {}
+        rows = []
+        with open(path) as f:
+            for line in f:
+                p = line.strip().split(",")
+                if len(p) >= 2:
+                    rows.append({"date": p[0], "main_net": float(p[1])})
+        return meta, rows
+    except Exception:  # noqa: BLE001
+        return {}, []
+
+
+def get_board_fflow(bk, days=600, force=False):
+    """板块主力净流入日历史（元，升序 [{date, main_net}]）。缓存同 _board_cache_ok 口径。"""
+    path = os.path.join(CACHE_DIR, "fflow_%s.csv" % bk)
+    today = time.strftime("%Y-%m-%d")
+    if not force and os.path.exists(path):
+        meta, rows = _read_fflow_file(path)
+        if rows:
+            if not market_closed_today():
+                return rows[-days:]
+            # 收盘后要求当日抓过且数据完整（push2delay 只回最近1天，短缓存视为未完成）
+            if meta.get("date") == today and len(rows) >= 30:
+                return rows[-days:]
+    try:
+        r = _get("http://push2his.eastmoney.com/api/qt/stock/fflow/kline/get", params={
+            "secid": "90." + bk,
+            "fields1": "f1,f2,f3",
+            "fields2": "f51,f52",
+            "klt": 101, "beg": 0, "end": 20500101,
+        })
+    except Exception:  # noqa: BLE001
+        if os.path.exists(path):
+            _, old_rows = _read_fflow_file(path)
+            if len(old_rows) >= 80:
+                return old_rows[-days:]
+        raise
+    kl = (r.json().get("data") or {}).get("klines") or []
+    rows = []
+    for line in kl:
+        p = line.split(",")
+        if len(p) >= 2:
+            try:
+                rows.append({"date": p[0], "main_net": float(p[1])})
+            except ValueError:
+                continue
+    # 短响应自愈：本次拿到的天数比旧缓存还少/相近时不覆盖旧缓存（等 push2his 恢复后补全）
+    if len(rows) < 30 and os.path.exists(path):
+        _, old_rows = _read_fflow_file(path)
+        if len(old_rows) >= len(rows):
+            return (old_rows if len(old_rows) > len(rows) else rows)[-days:]
+    with open(path, "w") as f:
+        f.write(json.dumps({"date": today, "ts": time.time()}) + "\n")
+        for x in rows:
+            f.write("%s,%s\n" % (x["date"], x["main_net"]))
+    return rows[-days:]
+
+
+def fetch_board_data(bks, days=600, workers=8):
+    """并发拉取板块K线+资金流（冷启动用）。失败回退旧缓存。
+    返回 ({bk: kline_rows}, {bk: fflow_rows})；K线不足80根的板块从K线字典剔除。"""
+    kl_out, ff_out = {}, {}
+    n_fail = 0
+
+    def _one(bk):
+        r = None
+        try:
+            r = get_board_kline(bk, days)
+        except Exception:  # noqa: BLE001
+            if os.path.exists(os.path.join(CACHE_DIR, "kline_%s.csv" % bk)):
+                _, old = _read_kline_file(os.path.join(CACHE_DIR, "kline_%s.csv" % bk))
+                r = old[-days:] if len(old) >= 80 else None
+        f = None
+        try:
+            f = get_board_fflow(bk, days)
+        except Exception:  # noqa: BLE001
+            if os.path.exists(os.path.join(CACHE_DIR, "fflow_%s.csv" % bk)):
+                _, old = _read_fflow_file(os.path.join(CACHE_DIR, "fflow_%s.csv" % bk))
+                f = old[-days:] if len(old) >= 80 else None
+        return bk, r, f
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for bk, r, f in ex.map(_one, bks):
+            if r and len(r) >= 80:
+                kl_out[bk] = r
+            if f:
+                ff_out[bk] = f
+            if r is None:
+                n_fail += 1
+    if n_fail:
+        print("     [warn] %d个板块K线不足（将按中性分处理）" % n_fail)
+    return kl_out, ff_out
 
 
 def fetch_klines(codes, days=600, workers=8):

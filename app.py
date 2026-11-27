@@ -89,14 +89,34 @@ def compute_picks(max_age_hours=6.0, non_blocking=False):
                 latest_date = d
         # 只保留最新交易日有数据的股票
         idx_of = {c: (len(rows) - 1 if rows[-1]["date"] == latest_date else None) for c, rows in rows_map.items()}
+        # 行业前沿倾斜：与回测 --industry-tilt 同口径（配置在 data/autotrade.json，默认关闭）
+        tilt = float(_load_json(os.path.join(BASE, "data", "autotrade.json"), {})
+                     .get("industry_tilt", 0.0))
+        code2bk, ind_score_of = {}, {}
+        if tilt > 0:
+            try:
+                import industry as ind_mod
+                uni = ind_mod.BoardUniverse(quiet=True)
+                stock_rows = md.get_stock_list(limit=600)   # 带行业名(当日缓存)
+                code2bk = uni.code_industry({r[0]: r[4] for r in stock_rows})
+                sc = uni.scores_at(latest_date)
+                ind_score_of = {c: sc[bk]["score"] for c, bk in code2bk.items()
+                                if bk and sc.get(bk) and sc[bk].get("score") is not None}
+            except Exception:  # noqa: BLE001
+                code2bk, ind_score_of = {}, {}
         cands = []
         for code, i in idx_of.items():
             if i is None:
                 continue
             sig = st.compute_signal(rows_map[code], i, name=names.get(code, ""), code=code)
             if sig:
+                score, reason = sig
+                if tilt and ind_score_of.get(code) is not None:
+                    score += tilt * (ind_score_of[code] - 0.5)
+                    reason = reason + "; 行业%.2f" % ind_score_of[code]
                 cands.append({"code": code, "name": names.get(code, ""),
-                              "score": round(sig[0], 3), "reason": sig[1]})
+                              "score": round(score, 3), "reason": reason,
+                              "bk": code2bk.get(code, "")})
         cands.sort(key=lambda x: -x["score"])
         result = {"ts": time.time(), "date": latest_date, "n_pool": len(rows_map),
                   "codes": [c["code"] for c in cands],
@@ -163,6 +183,8 @@ def api_state():
         # 自动交易(#3)
         "auto_enabled": bool(at_cfg.get("enabled")),
         "auto_max_positions": int(at_cfg.get("max_positions", 10)),
+        "auto_industry_tilt": float(at_cfg.get("industry_tilt", 0.0)),
+        "auto_max_per_industry": int(at_cfg.get("max_per_industry", 3)),
     })
 
 
@@ -189,6 +211,18 @@ def api_autotrade():
                 cfg[k] = int(body[k])
             except (TypeError, ValueError):
                 continue
+    for k in ("industry_tilt",):
+        if k in body:
+            try:
+                cfg[k] = max(0.0, min(0.5, float(body[k])))
+            except (TypeError, ValueError):
+                continue
+    for k in ("max_per_industry",):
+        if k in body:
+            try:
+                cfg[k] = max(1, min(10, int(body[k])))
+            except (TypeError, ValueError):
+                continue
     at.save_cfg(cfg)
     return jsonify({"ok": True, "msg": "已更新自动交易配置"})
 
@@ -209,6 +243,78 @@ def api_reset():
 @app.route("/api/backtest")
 def api_backtest():
     return jsonify(_load_json(BT_PATH, {}))
+
+
+# ------------------------------------------------------------------ 行业前沿
+
+_IND_CACHE = {"ts": 0.0, "data": None}   # 10分钟进程内缓存（板块数据当日基本不变）
+_FETCH_SENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_cache", ".fetching")
+
+
+def _board_as_of(uni):
+    """最近完成交易日：各板块K线末日取众数。"""
+    from collections import Counter
+    last_dates = [arr[-1][0] for arr in uni._kl.values() if arr]
+    if not last_dates:
+        return None
+    return Counter(last_dates).most_common(1)[0][0]
+
+
+def compute_industries(force=False):
+    """行业板块前沿分析：496板块得分 + 当前持仓行业暴露（板块数据未缓存时返回空结构）。"""
+    if not force and _IND_CACHE["data"] is not None and (time.time() - _IND_CACHE["ts"]) < 600:
+        return _IND_CACHE["data"]
+    import industry as ind_mod
+    fetching = os.path.exists(_FETCH_SENT)
+    uni = ind_mod.BoardUniverse(quiet=True, offline=fetching)
+    out = {"ok": False, "n_boards": 0, "n_scored": 0, "as_of": None,
+           "leaders": [], "laggards": [], "holdings": []}
+    if len(uni._kl) < 100:
+        out["note"] = ("板块数据回填中（%d/496已缓存），完成后点刷新" % len(uni._kl)
+                       if fetching else
+                       "板块数据未缓存完整（%d/496）：运行 scripts/fetch_boards.py 后点刷新" % len(uni._kl))
+        _IND_CACHE.update(ts=time.time(), data=out)
+        return out
+    as_of = _board_as_of(uni)
+    if not as_of:
+        out["note"] = "板块K线无数据"
+        _IND_CACHE.update(ts=time.time(), data=out)
+        return out
+    sc = uni.scores_at(as_of)
+    valid = sorted(((bk, v) for bk, v in sc.items() if v), key=lambda x: -x[1]["score"])
+    if not valid:
+        out["note"] = "无足够板块数据（需60日K线）"
+        _IND_CACHE.update(ts=time.time(), data=out)
+        return out
+    import portfolio as pf
+    state = pf.load()
+    stock_rows = md.get_stock_list(limit=600)
+    code_ind = {r[0]: r[4] for r in stock_rows}
+    code2bk = uni.code_industry(code_ind)
+    held_bk = {}
+    for code in state["positions"]:
+        bk = code2bk.get(code)
+        if bk:
+            held_bk[bk] = held_bk.get(bk, 0) + 1
+    holdings = []
+    for bk, n in sorted(held_bk.items(), key=lambda x: -(sc.get(bk) or {}).get("score", 0)):
+        v = sc.get(bk) or {}
+        holdings.append({"bk": bk, "name": uni.bk2name.get(bk, bk), "n": n,
+                         "score": v.get("score"), "ret20": v.get("ret20")})
+    out.update(ok=True, n_boards=len(uni.bk2name), n_scored=len(valid), as_of=as_of,
+               leaders=[{"bk": bk, "name": uni.bk2name.get(bk, bk), **v} for bk, v in valid[:12]],
+               laggards=[{"bk": bk, "name": uni.bk2name.get(bk, bk), **v} for bk, v in valid[-12:][::-1]],
+               holdings=holdings)
+    _IND_CACHE.update(ts=time.time(), data=out)
+    return out
+
+
+@app.route("/api/industries")
+def api_industries():
+    try:
+        return jsonify(compute_industries(force=request.args.get("refresh") == "1"))
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"ok": False, "note": "行业模块异常: %s" % e})
 
 
 @app.route("/api/buy", methods=["POST"])
@@ -331,6 +437,14 @@ button:hover{background:#2f639a}button.sellb{background:#5c3d78}
  <div class="card"><h2>最近交易记录</h2>
    <table><thead><tr><th>时间</th><th>操作</th><th>名称</th><th>价格</th><th>股数</th><th>备注</th></tr></thead>
    <tbody id="tradebody"></tbody></table></div>
+</div>
+
+<div class="grid" style="grid-template-columns:1fr">
+ <div class="card"><h2>行业前沿（申万行业 · 20日动量60% + 60日动量20% + 主力净流入20%）
+   <span class="right"><span class="tag" id="indmeta"></span>
+   <button id="indrefresh" style="margin-left:8px;padding:1px 10px;font-size:11px">刷新</button></span></h2>
+   <div id="indbody" style="color:var(--dim)">加载中…（首次需板块数据缓存, 约1-2分钟）</div>
+   <div class="note" id="indnote"></div></div>
 </div>
 
 <div class="note">说明：① 行情来自腾讯/东方财富公开接口，盘中约3-5秒延迟；② 手动买入按最新实时价成交、动用1/3可用资金(最多3只)；自动交易则从股票池按策略分批买入(最多10只)，两者共用同一账户与止损规则；③ 费用=佣金万2.5(双边)+印花税万7.5(卖出)；④ 真实T+1开盘成交口径见「回测」。</div>
@@ -490,10 +604,36 @@ $("resetbtn").onclick=async()=>{
   const r=await j("/api/reset",{method:"POST"});alert(r.msg);refresh();renderRealEquity();
 };
 
+// ---- 行业前沿卡片 ----
+function indTbl(title,rows,empty){
+  const body=rows.length?rows.map(b=>`<tr><td>${b.name}</td><td>${b.score}</td>
+    <td class="${cls((b.ret20||0)*100)}">${pct((b.ret20||0)*100)}</td></tr>`).join("")
+    :`<tr><td colspan="3" style="color:var(--dim)">${empty}</td></tr>`;
+  return `<div style="flex:1;min-width:0"><h3 style="font-size:12px;color:var(--dim);margin:2px 0 4px">${title}</h3>
+  <table><thead><tr><th>行业</th><th>得分</th><th>20日涨跌</th></tr></thead><tbody>${body}</tbody></table></div>`;
+}
+async function loadIndustries(refresh){
+  const box=$("indbody");
+  try{
+    const d=await j("/api/industries"+(refresh?"?refresh=1":""));
+    if(!d.ok){box.textContent=d.note||"板块数据未就绪";$("indnote").textContent="";return;}
+    $("indmeta").textContent=(d.as_of||"")+" · "+(d.n_scored||0)+"/"+(d.n_boards||0)+"板块";
+    const holds=(d.holdings||[]).length
+      ? d.holdings.map(h=>`<span class="tag">${h.name}(${h.n}只) ${h.score??"-"}</span>`).join(" ")
+      : "<span style='color:var(--dim)'>当前无持仓或持仓行业未匹配</span>";
+    box.innerHTML=`<div style="display:flex;gap:18px">
+      ${indTbl("领涨行业 TOP12",d.leaders||[],"暂无")}
+      ${indTbl("落后行业 TOP12",d.laggards||[],"暂无")}</div>
+      <div class="kv" style="margin-top:8px"><span>当前持仓行业暴露</span><b>${holds}</b></div>`;
+    $("indnote").textContent="得分=0.6×rank(20日涨幅)+0.2×rank(60日涨幅)+0.2×rank(20日主力净流入强度)，横截面百分位。自动交易开启行业倾斜(默认关)时按此得分加分+每行业限3只。";
+  }catch(e){box.textContent="加载失败: "+e;}
+}
+$("indrefresh").onclick=()=>loadIndustries(true);
+
 async function refresh(){try{const s=await j("/api/state");render(s);renderRealEquity()}catch(e){
   $("banner").style.display="block";$("banner").textContent="连接服务器失败: "+e;}}
 
-refresh();loadBacktestText();setSeg();
+refresh();loadBacktestText();loadIndustries();setSeg();
 setInterval(refresh,10000);window.onresize=()=>chart&&chart.resize();
 </script></body></html>"""
 
@@ -551,9 +691,26 @@ def _cli(args):
             at.set_enabled(False); print("自动交易已关闭")
         else:
             c = at.load_cfg()
-            print("自动交易: %s | 最多%d只 | 盯盘间隔%d秒 | 选股冷却%d分钟"
+            print("自动交易: %s | 最多%d只 | 盯盘间隔%d秒 | 选股冷却%d分钟 | 行业倾斜%s(每行业≤%d只)"
                   % ("开启中" if c.get("enabled") else "待机", c.get("max_positions", 10),
-                     c.get("check_sec", 30), c.get("buy_interval_min", 5)))
+                     c.get("check_sec", 30), c.get("buy_interval_min", 5),
+                     c.get("industry_tilt", 0.0), c.get("max_per_industry", 3)))
+    elif args.cmd == "industries":
+        d = compute_industries(force=args.refresh)
+        if not d.get("ok"):
+            print("板块数据未就绪: %s" % d.get("note", ""))
+            return
+        print("行业前沿  %s  得分板块%d/%d" % (d["as_of"], d["n_scored"], d["n_boards"]))
+        print("-- 领涨 TOP10 --")
+        for b in d["leaders"][:10]:
+            print("  %-12s 得分%.3f  20日%+.2f%%" % (b["name"], b["score"], (b.get("ret20") or 0) * 100))
+        print("-- 落后 TOP10 --")
+        for b in d["laggards"][:10]:
+            print("  %-12s 得分%.3f  20日%+.2f%%" % (b["name"], b["score"], (b.get("ret20") or 0) * 100))
+        if d["holdings"]:
+            print("-- 当前持仓行业暴露 --")
+            for h in d["holdings"]:
+                print("  %-12s %d只  得分%s" % (h["name"], h["n"], h["score"]))
 
 
 def main():
@@ -570,6 +727,8 @@ def main():
     pa = sub.add_parser("auto")
     pa.add_argument("action", nargs="?", choices=["on", "off"], default=None,
                     help="on/off切换; 不带参数则显示状态")
+    pi = sub.add_parser("industries", help="行业前沿(申万行业动量+资金流)")
+    pi.add_argument("--refresh", action="store_true", help="跳过10分钟缓存强制重算")
 
     args, rest = ap.parse_known_args()
     if args.cmd:

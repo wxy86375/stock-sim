@@ -1,22 +1,14 @@
 {
- "cash": 294.1359999999695,
+ "cash": 388.0382499999687,
  "initial_capital": 1000000.0,
  "positions": {
-  "601689": {
-   "name": "拓普集团",
-   "shares": 1800,
-   "cost_price": 53.26,
-   "peak": 53.44,
-   "buy_date": "2026-11-25",
-   "last_price": 49.15
-  },
   "000333": {
    "name": "美的集团",
    "shares": 1000,
    "cost_price": 93.56,
    "peak": 95.48,
    "buy_date": "2026-11-25",
-   "last_price": 94.14
+   "last_price": 92.99
   },
   "601601": {
    "name": "中国太保",
@@ -24,15 +16,15 @@
    "cost_price": 32.36,
    "peak": 32.67,
    "buy_date": "2026-11-25",
-   "last_price": 32.22
+   "last_price": 32.42
   },
   "601398": {
    "name": "工商银行",
    "shares": 11100,
    "cost_price": 9.1,
-   "peak": 9.25,
+   "peak": 9.27,
    "buy_date": "2026-11-25",
-   "last_price": 9.2
+   "last_price": 9.1
   },
   "601988": {
    "name": "中国银行",
@@ -40,7 +32,7 @@
    "cost_price": 7.38,
    "peak": 7.54,
    "buy_date": "2026-11-25",
-   "last_price": 7.5
+   "last_price": 7.33
   },
   "601985": {
    "name": "中国核电",
@@ -48,39 +40,48 @@
    "cost_price": 9.88,
    "peak": 9.97,
    "buy_date": "2026-11-25",
-   "last_price": 9.91
+   "last_price": 9.88
   },
   "601288": {
    "name": "农业银行",
    "shares": 13000,
    "cost_price": 7.78,
-   "peak": 8.0,
+   "peak": 8.02,
    "buy_date": "2026-11-25",
-   "last_price": 7.96
+   "last_price": 7.86
   },
   "601998": {
    "name": "中信银行",
    "shares": 10800,
    "cost_price": 9.44,
-   "peak": 9.63,
+   "peak": 9.74,
    "buy_date": "2026-11-25",
-   "last_price": 9.54
+   "last_price": 9.5
   },
   "601939": {
    "name": "建设银行",
    "shares": 8300,
    "cost_price": 12.17,
-   "peak": 12.66,
+   "peak": 12.76,
    "buy_date": "2026-11-25",
-   "last_price": 12.59
+   "last_price": 12.41
   },
   "601916": {
    "name": "浙商银行",
    "shares": 33900,
    "cost_price": 3.03,
-   "peak": 3.09,
+   "peak": 3.1,
    "buy_date": "2026-11-25",
-   "last_price": 3.06
+   "last_price": 3.1
+  },
+  "600600": {
+   "code": "600600",
+   "name": "青岛啤酒",
+   "shares": 1500,
+   "cost_price": 55.31,
+   "peak": 55.72,
+   "buy_date": "2026-11-26",
+   "last_price": 55.63
   }
  },
  "trades": [
@@ -182,6 +183,26 @@
    "price": 3.03,
    "shares": 33900,
    "fee": 25.68,
+   "note": "[自动]"
+  },
+  {
+   "time": "2026-11-26 11:43",
+   "side": "sell",
+   "code": "601689",
+   "name": "拓普集团",
+   "price": 46.19,
+   "shares": 1800,
+   "fee": 62.36,
+   "note": "移动止损 盈亏 -13.27%"
+  },
+  {
+   "time": "2026-11-26 11:49",
+   "side": "buy",
+   "code": "600600",
+   "name": "青岛啤酒",
+   "price": 55.31,
+   "shares": 1500,
+   "fee": 20.74,
    "note": "[自动]"
   }
  ]
